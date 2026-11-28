@@ -2165,6 +2165,12 @@ int zip_entry_close(struct zip_t *zip) {
     goto cleanup;
   }
 
+  if (!zip->entry.name) {
+    // no entry is open
+    err = ZIP_ENOENT;
+    goto cleanup;
+  }
+
 #if !ZIP_ENABLE_DEFLATE
   (void)pzip;
   err = ZIP_EINVMODE;

@@ -92,12 +92,38 @@ MU_TEST(test_fwrite) {
   zip_close(zip);
 }
 
+MU_TEST(test_entry_close_without_open) {
+  struct zip_t *zip = zip_open(ZIPNAME, ZIP_DEFAULT_COMPRESSION_LEVEL, 'w');
+  mu_check(zip != NULL);
+
+  // no entry open yet
+  mu_assert_int_eq(ZIP_ENOENT, zip_entry_close(zip));
+
+  mu_assert_int_eq(0, zip_entry_open(zip, "test/test-1.txt"));
+  mu_assert_int_eq(0, zip_entry_write(zip, TESTDATA1, strlen(TESTDATA1)));
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  // the entry is already closed
+  mu_assert_int_eq(ZIP_ENOENT, zip_entry_close(zip));
+  zip_close(zip);
+
+  zip = zip_open(ZIPNAME, ZIP_DEFAULT_COMPRESSION_LEVEL, 'a');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(ZIP_ENOENT, zip_entry_close(zip));
+  zip_close(zip);
+
+  zip = zip_open(ZIPNAME, 0, 'r');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(1, zip_entries_total(zip));
+  zip_close(zip);
+}
+
 MU_TEST_SUITE(test_write_suite) {
   MU_SUITE_CONFIGURE(&test_setup, &test_teardown);
 
   MU_RUN_TEST(test_write);
   MU_RUN_TEST(test_write_utf);
   MU_RUN_TEST(test_fwrite);
+  MU_RUN_TEST(test_entry_close_without_open);
 }
 
 #define UNUSED(x) (void)x
