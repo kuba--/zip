@@ -511,6 +511,48 @@ MU_TEST(test_noallocreadwithoffset_truncated_stream) {
   zip_stream_close(zip);
 }
 
+MU_TEST(test_read_local_header_ofs_past_end) {
+  // a zip64 local header offset past the end of an in-memory archive must fail
+  // the read without forming an out-of-range pointer (UBSan pointer-overflow)
+  unsigned char arc[128];
+  size_t pos = 0, cds;
+  void *buf = NULL;
+  size_t bufsize = 0;
+
+  memset(arc + pos, 0, 46);
+  dz_put32(arc + pos + 0, 0x02014b50UL);
+  dz_put16(arc + pos + 4, 0x0014);
+  dz_put16(arc + pos + 6, 20);
+  dz_put32(arc + pos + 20, 0xFFFFFFFFUL); /* compressed size sentinel */
+  dz_put32(arc + pos + 24, 0xFFFFFFFFUL); /* uncompressed size sentinel */
+  dz_put16(arc + pos + 28, 1);
+  dz_put16(arc + pos + 30, 28);           /* extra field length */
+  dz_put32(arc + pos + 42, 0xFFFFFFFFUL); /* local header offset sentinel */
+  pos += 46;
+  arc[pos++] = 'a';
+  dz_put16(arc + pos + 0, 0x0001); /* zip64 extended information */
+  dz_put16(arc + pos + 2, 24);
+  dz_put64(arc + pos + 4, 1);
+  dz_put64(arc + pos + 12, 1);
+  dz_put64(arc + pos + 20, 0xFFFFFFFFFFFFFFF0ULL);
+  pos += 28;
+  cds = pos;
+
+  memset(arc + pos, 0, 22);
+  dz_put32(arc + pos + 0, 0x06054b50UL);
+  dz_put16(arc + pos + 8, 1);
+  dz_put16(arc + pos + 10, 1);
+  dz_put32(arc + pos + 12, (unsigned long)cds);
+  pos += 22;
+
+  struct zip_t *zip = zip_stream_open((const char *)arc, pos, 0, 'r');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_openbyindex(zip, 0));
+  mu_check(zip_entry_read(zip, &buf, &bufsize) < 0);
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  zip_stream_close(zip);
+}
+
 MU_TEST_SUITE(test_read_suite) {
   MU_SUITE_CONFIGURE(&test_setup, &test_teardown);
 
@@ -523,6 +565,7 @@ MU_TEST_SUITE(test_read_suite) {
   MU_RUN_TEST(test_open_zero_comp_size_rejected);
   MU_RUN_TEST(test_noallocreadwithoffset_streams_window);
   MU_RUN_TEST(test_noallocreadwithoffset_truncated_stream);
+  MU_RUN_TEST(test_read_local_header_ofs_past_end);
 }
 
 #define UNUSED(x) (void)x
