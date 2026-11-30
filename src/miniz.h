@@ -1235,6 +1235,7 @@ struct tinfl_decompressor_tag {
       m_table_sizes[TINFL_MAX_HUFF_TABLES];
   tinfl_bit_buf_t m_bit_buf;
   size_t m_dist_from_out_buf_start;
+  mz_uint64 m_total_out;
   mz_int16 m_look_up[TINFL_MAX_HUFF_TABLES][TINFL_FAST_LOOKUP_SIZE];
   mz_int16 m_tree_0[TINFL_MAX_HUFF_SYMBOLS_0 * 2];
   mz_int16 m_tree_1[TINFL_MAX_HUFF_SYMBOLS_1 * 2];
@@ -4348,7 +4349,7 @@ extern "C" {
  * 1+zillion bytes */
 /* following the deflate data and our non-conservative read-ahead path won't
  * kick in here on this code. This is much trickier. */
-#define TINFL_HUFF_DECODE(state_index, sym, pLookUp, pTree)                    \
+#define TINFL_HUFF_DECODE(state_index, fail_index, sym, pLookUp, pTree)        \
   do {                                                                         \
     int temp;                                                                  \
     mz_uint code_len, c;                                                       \
@@ -4370,6 +4371,9 @@ extern "C" {
         temp = pTree[~temp + ((bit_buf >> code_len++) & 1)];                   \
       } while (temp < 0);                                                      \
     }                                                                          \
+    /* an unassigned code has no length; fail rather than decode it forever */ \
+    if (!code_len)                                                             \
+      TINFL_CR_RETURN_FOREVER(fail_index, TINFL_STATUS_FAILED);                \
     sym = temp;                                                                \
     bit_buf >>= code_len;                                                      \
     num_bits -= code_len;                                                      \
@@ -4450,6 +4454,7 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r,
   TINFL_CR_BEGIN
 
   bit_buf = num_bits = dist = counter = num_extra = r->m_zhdr0 = r->m_zhdr1 = 0;
+  r->m_total_out = 0;
   r->m_z_adler32 = r->m_check_adler32 = 1;
   if (decomp_flags & TINFL_FLAG_PARSE_ZLIB_HEADER) {
     TINFL_GET_BYTE(1, r->m_zhdr0);
@@ -4601,7 +4606,7 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r,
           for (counter = 0;
                counter < (r->m_table_sizes[0] + r->m_table_sizes[1]);) {
             mz_uint s;
-            TINFL_HUFF_DECODE(16, dist, r->m_look_up[2], r->m_tree_2);
+            TINFL_HUFF_DECODE(16, 56, dist, r->m_look_up[2], r->m_tree_2);
             if (dist < 16) {
               r->m_len_codes[counter++] = (mz_uint8)dist;
               continue;
@@ -4629,7 +4634,7 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r,
         for (;;) {
           if (((pIn_buf_end - pIn_buf_cur) < 4) ||
               ((pOut_buf_end - pOut_buf_cur) < 2)) {
-            TINFL_HUFF_DECODE(23, counter, r->m_look_up[0], r->m_tree_0);
+            TINFL_HUFF_DECODE(23, 57, counter, r->m_look_up[0], r->m_tree_0);
             if (counter >= 256)
               break;
             while (pOut_buf_cur >= pOut_buf_end) {
@@ -4718,7 +4723,7 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r,
           counter += extra_bits;
         }
 
-        TINFL_HUFF_DECODE(26, dist, r->m_look_up[1], r->m_tree_1);
+        TINFL_HUFF_DECODE(26, 58, dist, r->m_look_up[1], r->m_tree_1);
         num_extra = s_dist_extra[dist];
         dist = s_dist_base[dist];
         if (num_extra) {
@@ -4732,6 +4737,11 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r,
              dist_from_out_buf_start == 0) &&
             (decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF)) {
           TINFL_CR_RETURN_FOREVER(37, TINFL_STATUS_FAILED);
+        }
+        /* a wrapping buffer holds stale bytes until it has been filled once */
+        if (!(decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) &&
+            dist > r->m_total_out + (mz_uint64)(pOut_buf_cur - pOut_buf_next)) {
+          TINFL_CR_RETURN_FOREVER(55, TINFL_STATUS_FAILED);
         }
 
         pSrc = pOut_buf_start +
@@ -4842,6 +4852,7 @@ common_exit:
   r->m_dist_from_out_buf_start = dist_from_out_buf_start;
   *pIn_buf_size = pIn_buf_cur - pIn_buf_next;
   *pOut_buf_size = pOut_buf_cur - pOut_buf_next;
+  r->m_total_out += *pOut_buf_size;
   if ((decomp_flags &
        (TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_COMPUTE_ADLER32)) &&
       (status >= 0)) {
@@ -6046,6 +6057,10 @@ static mz_bool mz_zip_reader_read_central_dir(mz_zip_archive *pZip,
       n -= total_header_size;
       p += total_header_size;
     }
+
+    /* drop bytes after the last header (e.g. a digital signature) so entries
+     * appended later follow the headers that readers walk */
+    pZip->m_pState->m_central_dir.m_size -= n;
   }
 
   if (sort_central_dir)
@@ -6718,7 +6733,8 @@ static mz_bool mz_zip_reader_extract_to_mem_no_alloc1(
   cur_file_ofs += (mz_uint64)(MZ_ZIP_LOCAL_DIR_HEADER_SIZE) +
                   MZ_READ_LE16(pLocal_header + MZ_ZIP_LDH_FILENAME_LEN_OFS) +
                   MZ_READ_LE16(pLocal_header + MZ_ZIP_LDH_EXTRA_LEN_OFS);
-  if ((cur_file_ofs + file_stat.m_comp_size) > pZip->m_archive_size)
+  if ((cur_file_ofs > pZip->m_archive_size) ||
+      (file_stat.m_comp_size > pZip->m_archive_size - cur_file_ofs))
     return mz_zip_set_error(pZip, MZ_ZIP_INVALID_HEADER_OR_CORRUPTED);
 
   if ((flags & MZ_ZIP_FLAG_COMPRESSED_DATA) || (!file_stat.m_method)) {
@@ -6959,7 +6975,8 @@ mz_bool mz_zip_reader_extract_to_callback(mz_zip_archive *pZip,
   cur_file_ofs += (mz_uint64)(MZ_ZIP_LOCAL_DIR_HEADER_SIZE) +
                   MZ_READ_LE16(pLocal_header + MZ_ZIP_LDH_FILENAME_LEN_OFS) +
                   MZ_READ_LE16(pLocal_header + MZ_ZIP_LDH_EXTRA_LEN_OFS);
-  if ((cur_file_ofs + file_stat.m_comp_size) > pZip->m_archive_size)
+  if ((cur_file_ofs > pZip->m_archive_size) ||
+      (file_stat.m_comp_size > pZip->m_archive_size - cur_file_ofs))
     return mz_zip_set_error(pZip, MZ_ZIP_INVALID_HEADER_OR_CORRUPTED);
 
   /* Decompress the file either directly from memory or from a file input
@@ -7206,8 +7223,9 @@ mz_zip_reader_extract_iter_new(mz_zip_archive *pZip, mz_uint file_index,
       (mz_uint64)(MZ_ZIP_LOCAL_DIR_HEADER_SIZE) +
       MZ_READ_LE16(pLocal_header + MZ_ZIP_LDH_FILENAME_LEN_OFS) +
       MZ_READ_LE16(pLocal_header + MZ_ZIP_LDH_EXTRA_LEN_OFS);
-  if ((pState->cur_file_ofs + pState->file_stat.m_comp_size) >
-      pZip->m_archive_size) {
+  if ((pState->cur_file_ofs > pZip->m_archive_size) ||
+      (pState->file_stat.m_comp_size >
+       pZip->m_archive_size - pState->cur_file_ofs)) {
     mz_zip_set_error(pZip, MZ_ZIP_INVALID_HEADER_OR_CORRUPTED);
     pZip->m_pFree(pZip->m_pAlloc_opaque, pState);
     return NULL;
@@ -7252,7 +7270,7 @@ mz_zip_reader_extract_iter_new(mz_zip_archive *pZip, mz_uint file_index,
     if (NULL == (pState->pWrite_buf = pZip->m_pAlloc(pZip->m_pAlloc_opaque, 1,
                                                      TINFL_LZ_DICT_SIZE))) {
       mz_zip_set_error(pZip, MZ_ZIP_ALLOC_FAILED);
-      if (pState->pRead_buf)
+      if (pState->pRead_buf && !pZip->m_pState->m_pMem)
         pZip->m_pFree(pZip->m_pAlloc_opaque, pState->pRead_buf);
       pZip->m_pFree(pZip->m_pAlloc_opaque, pState);
       return NULL;
