@@ -661,9 +661,8 @@ MU_TEST(test_append_after_central_dir_signature) {
   // record) must not hide an entry appended later
   const unsigned char sig[] = {'P', 'K', 5, 5, 0, 0};
   unsigned char arc[128], *eocd;
-  char *out = NULL;
-  size_t outsize = 0;
   size_t n = dz_one_entry(arc, 0, (const unsigned char *)"x", 1, 1, 1);
+  FILE *f;
 
   eocd = arc + n - 22;
   memmove(eocd + sizeof(sig), eocd, 22);
@@ -672,22 +671,25 @@ MU_TEST(test_append_after_central_dir_signature) {
   eocd[12] += sizeof(sig); /* central directory size */
   n += sizeof(sig);
 
-  struct zip_t *zip = zip_stream_open((const char *)arc, n, 0, 'a');
+  f = fopen(ZIPNAME, "wb");
+  mu_check(f != NULL);
+  mu_assert_int_eq((int)n, (int)fwrite(arc, 1, n, f));
+  mu_assert_int_eq(0, fclose(f));
+
+  struct zip_t *zip = zip_open(ZIPNAME, 0, 'a');
   mu_check(zip != NULL);
   mu_assert_int_eq(0, zip_entry_open(zip, "b"));
   mu_assert_int_eq(0, zip_entry_write(zip, "y", 1));
   mu_assert_int_eq(0, zip_entry_close(zip));
-  mu_check(zip_stream_copy(zip, (void **)&out, &outsize) > 0);
-  zip_stream_close(zip);
+  zip_close(zip);
 
-  zip = zip_stream_open(out, outsize, 0, 'r');
+  zip = zip_open(ZIPNAME, 0, 'r');
   mu_check(zip != NULL);
   mu_assert_int_eq(2, (int)zip_entries_total(zip));
   mu_assert_int_eq(0, zip_entry_openbyindex(zip, 1));
   mu_assert_int_eq(0, strcmp("b", zip_entry_name(zip)));
   mu_assert_int_eq(0, zip_entry_close(zip));
-  zip_stream_close(zip);
-  free(out);
+  zip_close(zip);
 }
 
 MU_TEST_SUITE(test_read_suite) {
