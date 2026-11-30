@@ -553,6 +553,143 @@ MU_TEST(test_read_local_header_ofs_past_end) {
   zip_stream_close(zip);
 }
 
+// One entry "a" with the given method and data, declaring both sizes in a
+// zip64 field.
+static size_t dz_one_entry(unsigned char *arc, unsigned method,
+                           const unsigned char *data, size_t n,
+                           unsigned long long cs, unsigned long long us) {
+  size_t pos, cd;
+
+  memset(arc, 0, 30);
+  dz_put32(arc + 0, 0x04034b50UL);
+  dz_put16(arc + 4, 20);
+  dz_put16(arc + 8, method);
+  dz_put16(arc + 26, 1);
+  arc[30] = 'a';
+  memcpy(arc + 31, data, n);
+  pos = 31 + n;
+
+  cd = pos;
+  memset(arc + pos, 0, 46);
+  dz_put32(arc + pos + 0, 0x02014b50UL);
+  dz_put16(arc + pos + 4, 0x0014);
+  dz_put16(arc + pos + 6, 20);
+  dz_put16(arc + pos + 10, method);
+  dz_put32(arc + pos + 20, 0xFFFFFFFFUL); /* compressed size sentinel */
+  dz_put32(arc + pos + 24, 0xFFFFFFFFUL); /* uncompressed size sentinel */
+  dz_put16(arc + pos + 28, 1);
+  dz_put16(arc + pos + 30, 20); /* extra field length */
+  arc[pos + 46] = 'a';
+  dz_put16(arc + pos + 47, 0x0001); /* zip64 extended information */
+  dz_put16(arc + pos + 49, 16);
+  dz_put64(arc + pos + 51, us);
+  dz_put64(arc + pos + 59, cs);
+  pos += 67;
+
+  memset(arc + pos, 0, 22);
+  dz_put32(arc + pos + 0, 0x06054b50UL);
+  dz_put16(arc + pos + 8, 1);
+  dz_put16(arc + pos + 10, 1);
+  dz_put32(arc + pos + 12, (unsigned long)(pos - cd));
+  dz_put32(arc + pos + 16, (unsigned long)cd);
+  return pos + 22;
+}
+
+static size_t dz_count(void *arg, uint64_t offset, const void *data,
+                       size_t size) {
+  (void)offset;
+  (void)data;
+  *(size_t *)arg += size;
+  return size;
+}
+
+MU_TEST(test_extract_comp_size_wraps) {
+  // a zip64 compressed size near 2^64 must not wrap the bounds check
+  unsigned char arc[128], out[200];
+  size_t total = 0;
+  size_t n =
+      dz_one_entry(arc, 0, (const unsigned char *)"x", 1, ~0ULL, sizeof(out));
+
+  struct zip_t *zip = zip_stream_open((const char *)arc, n, 0, 'r');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_openbyindex(zip, 0));
+  mu_check(zip_entry_extract(zip, dz_count, &total) < 0);
+  mu_assert_int_eq(0, (int)total);
+  mu_check(zip_entry_noallocreadwithoffset(zip, 0, sizeof(out), out) < 0);
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  zip_stream_close(zip);
+}
+
+MU_TEST(test_extract_distance_before_start) {
+  // a back-reference before the start of the output must fail instead of
+  // copying uninitialized memory
+  const unsigned char data[] = {0x03, 0x02, 0x00};
+  unsigned char arc[128], out[3];
+  size_t total = 0;
+  size_t n =
+      dz_one_entry(arc, 8, data, sizeof(data), sizeof(data), sizeof(out));
+
+  struct zip_t *zip = zip_stream_open((const char *)arc, n, 0, 'r');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_openbyindex(zip, 0));
+  mu_check(zip_entry_extract(zip, dz_count, &total) < 0);
+  mu_assert_int_eq(0, (int)total);
+  mu_check(zip_entry_noallocreadwithoffset(zip, 0, sizeof(out), out) < 0);
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  zip_stream_close(zip);
+}
+
+MU_TEST(test_extract_empty_huffman_tables) {
+  // Huffman tables without codes must fail instead of inflating zeros up to
+  // the declared size
+  const unsigned char data[] = {0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
+  unsigned char arc[128];
+  size_t total = 0;
+  size_t n = dz_one_entry(arc, 8, data, sizeof(data), sizeof(data), 1 << 20);
+
+  struct zip_t *zip = zip_stream_open((const char *)arc, n, 0, 'r');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_openbyindex(zip, 0));
+  mu_check(zip_entry_extract(zip, dz_count, &total) < 0);
+  mu_assert_int_eq(0, (int)total);
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  zip_stream_close(zip);
+}
+
+MU_TEST(test_append_after_central_dir_signature) {
+  // bytes after the last central directory header (here a digital signature
+  // record) must not hide an entry appended later
+  const unsigned char sig[] = {'P', 'K', 5, 5, 0, 0};
+  unsigned char arc[128], *eocd;
+  char *out = NULL;
+  size_t outsize = 0;
+  size_t n = dz_one_entry(arc, 0, (const unsigned char *)"x", 1, 1, 1);
+
+  eocd = arc + n - 22;
+  memmove(eocd + sizeof(sig), eocd, 22);
+  memcpy(eocd, sig, sizeof(sig));
+  eocd += sizeof(sig);
+  eocd[12] += sizeof(sig); /* central directory size */
+  n += sizeof(sig);
+
+  struct zip_t *zip = zip_stream_open((const char *)arc, n, 0, 'a');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_open(zip, "b"));
+  mu_assert_int_eq(0, zip_entry_write(zip, "y", 1));
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  mu_check(zip_stream_copy(zip, (void **)&out, &outsize) > 0);
+  zip_stream_close(zip);
+
+  zip = zip_stream_open(out, outsize, 0, 'r');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(2, (int)zip_entries_total(zip));
+  mu_assert_int_eq(0, zip_entry_openbyindex(zip, 1));
+  mu_assert_int_eq(0, strcmp("b", zip_entry_name(zip)));
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  zip_stream_close(zip);
+  free(out);
+}
+
 MU_TEST_SUITE(test_read_suite) {
   MU_SUITE_CONFIGURE(&test_setup, &test_teardown);
 
@@ -566,6 +703,10 @@ MU_TEST_SUITE(test_read_suite) {
   MU_RUN_TEST(test_noallocreadwithoffset_streams_window);
   MU_RUN_TEST(test_noallocreadwithoffset_truncated_stream);
   MU_RUN_TEST(test_read_local_header_ofs_past_end);
+  MU_RUN_TEST(test_extract_comp_size_wraps);
+  MU_RUN_TEST(test_extract_distance_before_start);
+  MU_RUN_TEST(test_extract_empty_huffman_tables);
+  MU_RUN_TEST(test_append_after_central_dir_signature);
 }
 
 #define UNUSED(x) (void)x
