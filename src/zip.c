@@ -2047,6 +2047,7 @@ static int _zip_entry_open(struct zip_t *zip, const char *entryname,
   return 0;
 
 cleanup:
+  zip->entry.index = -1;
   CLEANUP(zip->entry.name);
   return err;
 #endif /* ZIP_ENABLE_DEFLATE */
@@ -2162,6 +2163,11 @@ int zip_entry_close(struct zip_t *zip) {
 
   pzip = &(zip->archive);
   if (pzip->m_zip_mode == MZ_ZIP_MODE_READING) {
+    goto cleanup;
+  }
+
+  if (zip->entry.index < (ssize_t)0) {
+    err = ZIP_ENOENT;
     goto cleanup;
   }
 
@@ -2455,6 +2461,10 @@ int zip_entry_write(struct zip_t *zip, const void *buf, size_t bufsize) {
 
   if (!zip) {
     return ZIP_ENOINIT;
+  }
+
+  if (zip->entry.index < (ssize_t)0) {
+    return ZIP_ENOENT;
   }
 
   pzip = &(zip->archive);

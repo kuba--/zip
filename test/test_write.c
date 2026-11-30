@@ -92,12 +92,39 @@ MU_TEST(test_fwrite) {
   zip_close(zip);
 }
 
+MU_TEST(test_entry_write_close_without_open) {
+  char *buf = NULL;
+  size_t bufsize = 0;
+  struct zip_t *zip = zip_stream_open(NULL, 0, 0, 'w');
+  mu_check(zip != NULL);
+
+  // no entry is open yet
+  mu_assert_int_eq(ZIP_ENOENT, zip_entry_write(zip, "x", 1));
+  mu_assert_int_eq(ZIP_ENOENT, zip_entry_close(zip));
+
+  // the entry is already closed
+  mu_assert_int_eq(0, zip_entry_open(zip, "a.txt"));
+  mu_assert_int_eq(0, zip_entry_write(zip, TESTDATA1, strlen(TESTDATA1)));
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  mu_assert_int_eq(ZIP_ENOENT, zip_entry_close(zip));
+
+  // a failed open leaves no entry open (zip_stream_copy finalizes the archive)
+  mu_check(zip_stream_copy(zip, (void **)&buf, &bufsize) > 0);
+  mu_check(zip_entry_open(zip, "b.txt") < 0);
+  mu_assert_int_eq(ZIP_ENOENT, zip_entry_write(zip, "x", 1));
+  mu_assert_int_eq(ZIP_ENOENT, zip_entry_close(zip));
+
+  zip_stream_close(zip);
+  free(buf);
+}
+
 MU_TEST_SUITE(test_write_suite) {
   MU_SUITE_CONFIGURE(&test_setup, &test_teardown);
 
   MU_RUN_TEST(test_write);
   MU_RUN_TEST(test_write_utf);
   MU_RUN_TEST(test_fwrite);
+  MU_RUN_TEST(test_entry_write_close_without_open);
 }
 
 #define UNUSED(x) (void)x
