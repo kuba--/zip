@@ -692,6 +692,40 @@ MU_TEST(test_append_after_central_dir_signature) {
   zip_close(zip);
 }
 
+MU_TEST(test_noallocreadwithoffset_crc_at_end) {
+  // a read that reaches the end of the entry checks its CRC (the helper leaves
+  // it zero); a valid stored entry still reads to the end
+  unsigned char arc[128], out[5];
+  char *abuf = NULL;
+  size_t asize = 0;
+  size_t n = dz_one_entry(arc, 0, (const unsigned char *)"hello", 5, 5, 5);
+
+  struct zip_t *zip = zip_stream_open((const char *)arc, n, 0, 'r');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_openbyindex(zip, 0));
+  mu_check(zip_entry_noallocreadwithoffset(zip, 0, sizeof(out), out) < 0);
+  mu_check(zip_entry_noallocreadwithoffset(zip, 2, 3, out) < 0);
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  zip_stream_close(zip);
+
+  zip = zip_stream_open(NULL, 0, 0, 'w');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_open(zip, "a"));
+  mu_assert_int_eq(0, zip_entry_write(zip, "hello", 5));
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  mu_check(zip_stream_copy(zip, (void **)&abuf, &asize) > 0);
+  zip_stream_close(zip);
+
+  zip = zip_stream_open(abuf, asize, 0, 'r');
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_openbyindex(zip, 0));
+  mu_assert_int_eq(3, (int)zip_entry_noallocreadwithoffset(zip, 2, 3, out));
+  mu_assert_int_eq(0, memcmp(out, "llo", 3));
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  zip_stream_close(zip);
+  free(abuf);
+}
+
 MU_TEST_SUITE(test_read_suite) {
   MU_SUITE_CONFIGURE(&test_setup, &test_teardown);
 
@@ -709,6 +743,7 @@ MU_TEST_SUITE(test_read_suite) {
   MU_RUN_TEST(test_extract_distance_before_start);
   MU_RUN_TEST(test_extract_empty_huffman_tables);
   MU_RUN_TEST(test_append_after_central_dir_signature);
+  MU_RUN_TEST(test_noallocreadwithoffset_crc_at_end);
 }
 
 #define UNUSED(x) (void)x

@@ -464,6 +464,8 @@ extern ZIP_EXPORT ssize_t zip_entry_noallocread(struct zip_t *zip, void *buf,
  *
  * @note the iterator api uses an allocation to create its state
  * @note each call will iterate from the start of the entry
+ * @note the CRC is checked only when the read reaches the end of the entry;
+ *       use zip_entry_read() to verify the whole entry
  *
  * @return the return code - the number of bytes actually read on success.
  *         Otherwise a negative number (< 0) on error (e.g. offset is too
@@ -547,9 +549,9 @@ extern ZIP_EXPORT ssize_t zip_entries_deletebyindex(struct zip_t *zip,
  *
  * If on_extract is not NULL, the callback will be called after
  * successfully extracted each zip entry.
- * Returning a negative value from the callback will cause abort and return an
- * error. The last argument (void *arg) is optional, which you can use to pass
- * data to the on_extract callback.
+ * Returning a negative value from the callback aborts the extraction and
+ * returns that value. The last argument (void *arg) is optional, which you can
+ * use to pass data to the on_extract callback.
  *
  * @param stream zip archive stream.
  * @param size stream size.
@@ -708,9 +710,9 @@ extern ZIP_EXPORT int zip_create(const char *zipname, const char *filenames[],
  *
  * If on_extract_entry is not NULL, the callback will be called after
  * successfully extracted each zip entry.
- * Returning a negative value from the callback will cause abort and return an
- * error. The last argument (void *arg) is optional, which you can use to pass
- * data to the on_extract_entry callback.
+ * Returning a negative value from the callback aborts the extraction and
+ * returns that value. The last argument (void *arg) is optional, which you can
+ * use to pass data to the on_extract_entry callback.
  *
  * @param zipname zip archive file.
  * @param dir output directory.

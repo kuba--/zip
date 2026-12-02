@@ -815,7 +815,9 @@ static int zip_archive_extract(mz_zip_archive *zip_archive, const char *dir,
     }
 
     if (on_extract) {
-      if (on_extract(path, arg) < 0) {
+      int rc = on_extract(path, arg);
+      if (rc < 0) {
+        err = rc;
         goto out;
       }
     }
@@ -2616,6 +2618,10 @@ static ssize_t zip_entry_decrypt_and_read(struct zip_t *zip, void **buf,
   if (enc_size < ZIP_PKWARE_ENCRYPT_HEADER_SIZE) {
     return (ssize_t)ZIP_EPASSWD;
   }
+  if (cur_file_ofs > pzip->m_archive_size ||
+      stat.m_comp_size > pzip->m_archive_size - cur_file_ofs) {
+    return (ssize_t)ZIP_EFREAD;
+  }
 
   enc_data = (mz_uint8 *)malloc(enc_size);
   if (!enc_data) {
@@ -2700,17 +2706,14 @@ static ssize_t zip_entry_decrypt_and_read(struct zip_t *zip, void **buf,
     return (ssize_t)out_pos;
   } else {
     size_t uncomp_size = (size_t)stat.m_uncomp_size;
-    if (uncomp_size == SIZE_MAX) {
-      free(enc_data);
-      return (ssize_t)ZIP_EOOMEM;
+    if (dec_size > uncomp_size) {
+      dec_size = uncomp_size;
     }
-    out_buf = malloc(uncomp_size + 1);
+    // size the copy from the stored data, not the declared size
+    out_buf = malloc(dec_size + 1);
     if (!out_buf) {
       free(enc_data);
       return (ssize_t)ZIP_EOOMEM;
-    }
-    if (dec_size > uncomp_size) {
-      dec_size = uncomp_size;
     }
     memcpy(out_buf, dec_data, dec_size);
 #ifndef MINIZ_DISABLE_ZIP_READER_CRC32_CHECKS
@@ -2864,7 +2867,9 @@ ssize_t zip_entry_noallocreadwithoffset(struct zip_t *zip, size_t offset,
   {
     mz_zip_reader_extract_iter_state *iter =
         mz_zip_reader_extract_iter_new(pzip, (mz_uint)zip->entry.index, 0);
+    int to_end = (mz_uint64)offset + size == zip->entry.uncomp_size;
     size_t nread = 0;
+    mz_uint8 tail;
 
     if (!iter) {
       return (ssize_t)ZIP_ENORITER;
@@ -2882,7 +2887,15 @@ ssize_t zip_entry_noallocreadwithoffset(struct zip_t *zip, size_t offset,
     if (offset == 0) {
       nread = mz_zip_reader_extract_iter_read(iter, buf, size);
     }
-    mz_zip_reader_extract_iter_free(iter);
+    // a read to the end decoded the whole entry: finish the stream so the
+    // iterator can check the size and CRC
+    if (to_end && nread == size &&
+        mz_zip_reader_extract_iter_read(iter, &tail, 1) != 0) {
+      nread = 0;
+    }
+    if (!mz_zip_reader_extract_iter_free(iter) && to_end) {
+      nread = 0;
+    }
 
     // size is clamped to the entry, so a short read means corrupt data
     return nread == size ? (ssize_t)nread : (ssize_t)ZIP_ENORITER;

@@ -181,6 +181,20 @@ MU_TEST(test_extract_cstream) {
   zip_cstream_close(zip);
 }
 
+static int on_extract_abort(const char *filename, void *arg) {
+  (void)filename;
+  ++*(int *)arg;
+  return -100;
+}
+
+MU_TEST(test_extract_callback_abort) {
+  // a negative callback result stops the extraction and is returned
+  int calls = 0;
+
+  mu_assert_int_eq(-100, zip_extract(ZIPNAME, ".", on_extract_abort, &calls));
+  mu_assert_int_eq(1, calls);
+}
+
 #if ZIP_HAVE_SYMLINK
 #include <string.h>
 #include <unistd.h>
@@ -696,6 +710,7 @@ MU_TEST_SUITE(test_extract_suite) {
   MU_RUN_TEST(test_extract);
   MU_RUN_TEST(test_extract_stream);
   MU_RUN_TEST(test_extract_cstream);
+  MU_RUN_TEST(test_extract_callback_abort);
 #if ZIP_HAVE_SYMLINK
   MU_RUN_TEST(test_extract_symlink_contained);
   MU_RUN_TEST(test_extract_symlink_absolute_rejected);
