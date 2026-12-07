@@ -16,8 +16,7 @@
 #define UNLINK unlink
 #endif
 
-#define MZ_ZIP64_MAX_CENTRAL_EXTRA_FIELD_SIZE                                  \
-  (sizeof(unsigned short) * 2 + sizeof(unsigned long long) * 3)
+#define ZIP64_DATA_DESCRIPTOR_SIZE 24
 #define MZ_ZIP_LOCAL_DIR_HEADER_SIZE 30
 
 static char ZIPNAME[L_tmpnam + 1] = {0};
@@ -1030,6 +1029,47 @@ static unsigned int te_rd32(const unsigned char *p) {
 static unsigned short te_rd16(const unsigned char *p) {
   return (unsigned short)(p[0] | (p[1] << 8));
 }
+
+MU_TEST(test_small_entry_has_no_empty_zip64_extra_fields) {
+  const char modes[] = {'w', 'w' - 64};
+  for (size_t i = 0; i < sizeof(modes); ++i) {
+    struct zip_t *zip = zip_stream_open(NULL, 0, 0, modes[i]);
+    mu_check(zip != NULL);
+    mu_assert_int_eq(0, zip_entry_open(zip, "part.xml"));
+    mu_assert_int_eq(0, zip_entry_write(zip, "<part/>", 7));
+    mu_assert_int_eq(0, zip_entry_close(zip));
+
+    void *buffer = NULL;
+    size_t size = 0;
+    const ssize_t copied = zip_stream_copy(zip, &buffer, &size);
+    zip_stream_close(zip);
+    mu_check(copied > 0 && buffer != NULL && size >= 30 + 46 + 22);
+
+    const unsigned char *data = buffer;
+    const unsigned char *end_record = data + size - 22;
+    mu_check(te_rd32(data) == 0x04034b50);
+    mu_check(te_rd32(end_record) == 0x06054b50);
+    const size_t central = te_rd32(end_record + 16);
+    mu_check(central <= size - 46);
+    mu_check(te_rd32(data + central) == 0x02014b50);
+    const unsigned short local_extra = te_rd16(data + 28);
+    const unsigned short central_extra = te_rd16(data + central + 30);
+
+    zip = zip_stream_open(buffer, size, 0, 'r');
+    mu_check(zip != NULL);
+    mu_assert_int_eq(0, zip_entry_open(zip, "part.xml"));
+    char content[7];
+    const ssize_t read = zip_entry_noallocread(zip, content, sizeof(content));
+    zip_stream_close(zip);
+    free(buffer);
+
+    mu_assert_int_eq(0, local_extra);
+    mu_assert_int_eq(0, central_extra);
+    mu_assert_int_eq(sizeof(content), read);
+    mu_check(memcmp(content, "<part/>", sizeof(content)) == 0);
+  }
+}
+
 static void te_wr16(unsigned char *p, unsigned short v) {
   p[0] = (unsigned char)v;
   p[1] = (unsigned char)(v >> 8);
@@ -1505,7 +1545,7 @@ MU_TEST(test_entry_offset) {
 
     printf("\n'%s'\n", zip_entry_name(zip));
     off = zip_entry_header_offset(zip) + MZ_ZIP_LOCAL_DIR_HEADER_SIZE +
-          strlen(zip_entry_name(zip)) + MZ_ZIP64_MAX_CENTRAL_EXTRA_FIELD_SIZE +
+          strlen(zip_entry_name(zip)) + ZIP64_DATA_DESCRIPTOR_SIZE +
           zip_entry_comp_size(zip);
     fprintf(stdout, "\n[%d: %s]: header: %llu, dir: %llu, size: %llu (%llu)\n",
             i, zip_entry_name(zip), zip_entry_header_offset(zip),
@@ -1741,6 +1781,7 @@ MU_TEST_SUITE(test_entry_suite) {
   MU_RUN_TEST(test_entry_index);
   MU_RUN_TEST(test_entry_openbyindex);
   MU_RUN_TEST(test_entry_read);
+  MU_RUN_TEST(test_small_entry_has_no_empty_zip64_extra_fields);
   MU_RUN_TEST(test_entry_name_too_long);
   MU_RUN_TEST(test_list_entries);
   MU_RUN_TEST(test_entries_deletebyindex);
