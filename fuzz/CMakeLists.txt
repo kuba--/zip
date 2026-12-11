@@ -16,9 +16,13 @@ target_link_libraries(fuzz_entry PRIVATE ${PROJECT_NAME} $ENV{LIB_FUZZING_ENGINE
 add_executable(fuzz_stream fuzz_stream.c)
 target_link_libraries(fuzz_stream PRIVATE ${PROJECT_NAME} $ENV{LIB_FUZZING_ENGINE})
 
+add_executable(fuzz_stream_password fuzz_stream_password.c)
+target_link_libraries(fuzz_stream_password PRIVATE ${PROJECT_NAME} $ENV{LIB_FUZZING_ENGINE})
+
 if (DEFINED ENV{OUT})
     install(TARGETS fuzz_entry DESTINATION $ENV{OUT})
     install(TARGETS fuzz_stream DESTINATION $ENV{OUT})
+    install(TARGETS fuzz_stream_password DESTINATION $ENV{OUT})
 else ()
     message(WARNING "Cannot install if $OUT is not defined!")
 endif ()
