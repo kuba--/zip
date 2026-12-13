@@ -1060,6 +1060,7 @@ MU_TEST(test_small_entry_has_no_empty_zip64_extra_fields) {
     mu_assert_int_eq(0, zip_entry_open(zip, "part.xml"));
     char content[7];
     const ssize_t read = zip_entry_noallocread(zip, content, sizeof(content));
+    mu_assert_int_eq(0, zip_entry_close(zip));
     zip_stream_close(zip);
     free(buffer);
 
