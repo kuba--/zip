@@ -1770,6 +1770,19 @@ int zip_offset(struct zip_t *zip, uint64_t *offset) {
   return 0;
 }
 
+#if ZIP_ENABLE_DEFLATE
+static mz_uint32 zip_write_zip64_extra_if_needed(mz_uint8 *buffer,
+                                                 mz_uint64 *uncomp_size,
+                                                 mz_uint64 *comp_size,
+                                                 mz_uint64 *header_offset) {
+  if (!uncomp_size && !comp_size && !header_offset) {
+    return 0;
+  }
+  return mz_zip_writer_create_zip64_extra_data(buffer, uncomp_size, comp_size,
+                                               header_offset);
+}
+#endif
+
 static int _zip_entry_open(struct zip_t *zip, const char *entryname,
                            int case_sensitive) {
   size_t entrylen = 0;
@@ -1925,9 +1938,8 @@ static int _zip_entry_open(struct zip_t *zip, const char *entryname,
   mz_zip_time_t_to_dos_time(zip->entry.m_time, &dos_time, &dos_date);
 #endif
 
-  // ZIP64 header with NULL sizes (sizes will be in the data descriptor, just
-  // after file data)
-  extra_size = mz_zip_writer_create_zip64_extra_data(
+  // Sizes are written in the data descriptor after the file data.
+  extra_size = zip_write_zip64_extra_if_needed(
       extra_data, NULL, NULL,
       (local_dir_header_ofs >= MZ_UINT32_MAX) ? &local_dir_header_ofs : NULL);
 
@@ -1972,8 +1984,8 @@ static int _zip_entry_open(struct zip_t *zip, const char *entryname,
 
   zip->entry.dir_offset += entrylen;
 
-  if (pzip->m_pWrite(pzip->m_pIO_opaque, zip->entry.dir_offset, extra_data,
-                     extra_size) != extra_size) {
+  if (extra_size && pzip->m_pWrite(pzip->m_pIO_opaque, zip->entry.dir_offset,
+                                   extra_data, extra_size) != extra_size) {
     err = ZIP_EWRTENT;
     goto cleanup;
   }
@@ -2329,7 +2341,7 @@ int zip_entry_close(struct zip_t *zip) {
   }
 
   pExtra_data = extra_data;
-  extra_size = mz_zip_writer_create_zip64_extra_data(
+  extra_size = zip_write_zip64_extra_if_needed(
       extra_data,
       (zip->entry.uncomp_size >= MZ_UINT32_MAX) ? &zip->entry.uncomp_size
                                                 : NULL,
