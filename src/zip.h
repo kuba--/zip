@@ -126,7 +126,8 @@ typedef long ssize_t; /* byte count or error */
 #define ZIP_ENORITER -34    // cannot initialize reader iterator
 #define ZIP_ECHKDIR -35     // check dir error path exists but is not directory
 #define ZIP_EPASSWD -36     // wrong password or password required
-#define ZIP_NERRORS 37      /** number of error codes **/
+#define ZIP_ELIMIT -37      // extraction limit exceeded
+#define ZIP_NERRORS 38      /** number of error codes **/
 
 /**
  * Looks up the error message string corresponding to an error number.
@@ -214,6 +215,46 @@ zip_open_with_password_and_error(const char *zipname, int level, char mode,
  * @param zip zip archive handler.
  */
 extern ZIP_EXPORT void zip_close(struct zip_t *zip);
+
+/**
+ * Opt-in bounds for extracting untrusted archives. A zero field means
+ * "no limit" for that bound; the default (all zero) preserves the
+ * historical unbounded behavior.
+ *
+ * max_entry_uncomp_size caps the declared uncompressed size of any
+ * single entry. max_total_uncomp_size caps the cumulative uncompressed
+ * bytes returned or written through a handle (partial reads count the
+ * bytes they return), or the sum over all entries for the whole-archive
+ * extraction functions. max_entries caps the number of entries in the
+ * archive. Sizes are the central-directory declared sizes, checked
+ * before any decompression, allocation or file write; the underlying
+ * inflater additionally fails an entry whose actual output does not
+ * match its declared size.
+ */
+struct zip_limits {
+  uint64_t max_entry_uncomp_size;
+  uint64_t max_total_uncomp_size;
+  size_t max_entries;
+};
+
+/**
+ * Sets extraction limits on an archive handle opened for reading.
+ * Passing NULL clears all limits (and the cumulative byte counter).
+ * If max_entries is set and the archive already holds more entries,
+ * returns ZIP_ELIMIT and leaves the previous limits unchanged.
+ *
+ * @return 0 on success, negative number (< 0) on error.
+ */
+extern ZIP_EXPORT int zip_set_limits(struct zip_t *zip,
+                                     const struct zip_limits *limits);
+
+/**
+ * Copies the limits currently set on a handle into @param limits.
+ *
+ * @return 0 on success, negative number (< 0) on error.
+ */
+extern ZIP_EXPORT int zip_get_limits(struct zip_t *zip,
+                                     struct zip_limits *limits);
 
 /**
  * Determines if the archive has a zip64 end of central directory headers.
@@ -566,6 +607,16 @@ zip_stream_extract(const char *stream, size_t size, const char *dir,
                    int (*on_extract)(const char *filename, void *arg),
                    void *arg);
 
+/**
+ * Like zip_stream_extract, but first scans the central directory and
+ * returns ZIP_ELIMIT, extracting nothing, if the archive exceeds any
+ * bound in @param limits (NULL means no limits).
+ */
+extern ZIP_EXPORT int zip_stream_extract_with_limits(
+    const char *stream, size_t size, const char *dir,
+    const struct zip_limits *limits,
+    int (*on_extract)(const char *filename, void *arg), void *arg);
+
 #endif /* ZIP_ENABLE_INFLATE */
 
 /**
@@ -725,6 +776,15 @@ extern ZIP_EXPORT int zip_extract(const char *zipname, const char *dir,
                                   int (*on_extract_entry)(const char *filename,
                                                           void *arg),
                                   void *arg);
+
+/**
+ * Like zip_extract, but first scans the central directory and returns
+ * ZIP_ELIMIT, extracting nothing, if the archive exceeds any bound in
+ * @param limits (NULL means no limits).
+ */
+extern ZIP_EXPORT int zip_extract_with_limits(
+    const char *zipname, const char *dir, const struct zip_limits *limits,
+    int (*on_extract_entry)(const char *filename, void *arg), void *arg);
 
 #endif /* ZIP_ENABLE_INFLATE */
 
