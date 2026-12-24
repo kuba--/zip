@@ -258,6 +258,8 @@ struct zip_t {
   mz_uint level;
   struct zip_entry_t entry;
   char *password;
+  struct zip_limits limits;
+  mz_uint64 extracted_total;
 };
 
 enum zip_modify_t {
@@ -350,6 +352,7 @@ static const char *const zip_errlist[ZIP_NERRORS] = {
     "cannot initialize reader iterator",
     "check dir error: path exists but is not directory",
     "wrong password or password required",
+    "extraction limit exceeded",
 };
 
 const char *zip_strerror(int errnum) {
@@ -360,6 +363,58 @@ const char *zip_strerror(int errnum) {
 
   return zip_errlist[errnum];
 }
+
+int zip_set_limits(struct zip_t *zip, const struct zip_limits *limits) {
+  if (!zip) {
+    return ZIP_ENOINIT;
+  }
+  if (!limits) {
+    memset(&zip->limits, 0, sizeof(zip->limits));
+    zip->extracted_total = 0;
+    return 0;
+  }
+  if (limits->max_entries &&
+      zip->archive.m_zip_mode == MZ_ZIP_MODE_READING &&
+      (mz_uint64)zip->archive.m_total_files > limits->max_entries) {
+    return ZIP_ELIMIT;
+  }
+  zip->limits = *limits;
+  return 0;
+}
+
+int zip_get_limits(struct zip_t *zip, struct zip_limits *limits) {
+  if (!zip) {
+    return ZIP_ENOINIT;
+  }
+  if (!limits) {
+    return ZIP_EINVAL;
+  }
+  *limits = zip->limits;
+  return 0;
+}
+
+#if ZIP_ENABLE_INFLATE
+/* Reject before decompression if producing `bytes` more uncompressed
+ * bytes from an entry of declared size `entry_size` would cross the
+ * per-entry or cumulative bound. */
+static int zip_check_limits(struct zip_t *zip, mz_uint64 entry_size,
+                            mz_uint64 bytes) {
+  if (zip->limits.max_entry_uncomp_size &&
+      entry_size > zip->limits.max_entry_uncomp_size) {
+    return ZIP_ELIMIT;
+  }
+  if (zip->limits.max_total_uncomp_size &&
+      (zip->extracted_total > zip->limits.max_total_uncomp_size ||
+       bytes > zip->limits.max_total_uncomp_size - zip->extracted_total)) {
+    return ZIP_ELIMIT;
+  }
+  return 0;
+}
+
+static void zip_count_extracted(struct zip_t *zip, mz_uint64 bytes) {
+  zip->extracted_total += bytes;
+}
+#endif /* ZIP_ENABLE_INFLATE */
 
 #if ZIP_ENABLE_DEFLATE
 #ifndef MINIZ_NO_STDIO
@@ -642,6 +697,7 @@ static int zip_mkdir_entry(const char *path) {
 }
 
 static int zip_archive_extract(mz_zip_archive *zip_archive, const char *dir,
+                               const struct zip_limits *limits,
                                int (*on_extract)(const char *filename,
                                                  void *arg),
                                void *arg) {
@@ -685,6 +741,36 @@ static int zip_archive_extract(mz_zip_archive *zip_archive, const char *dir,
   filename_size = sizeof(path) / sizeof(char) - dirlen;
   // Get and print information about each file in the archive.
   n = mz_zip_reader_get_num_files(zip_archive);
+  if (limits) {
+    /* Scan the central directory first so an over-limit archive is
+     * rejected before anything is written to disk. */
+    mz_uint64 total = 0;
+    if (limits->max_entries && n > limits->max_entries) {
+      err = ZIP_ELIMIT;
+      goto out;
+    }
+    for (i = 0; i < n; ++i) {
+      if (!mz_zip_reader_file_stat(zip_archive, i, &info)) {
+        err = ZIP_ENOENT;
+        goto out;
+      }
+      if (limits->max_entry_uncomp_size &&
+          info.m_uncomp_size > limits->max_entry_uncomp_size) {
+        err = ZIP_ELIMIT;
+        goto out;
+      }
+      if (info.m_uncomp_size > UINT64_MAX - total) {
+        err = ZIP_ELIMIT;
+        goto out;
+      }
+      total += info.m_uncomp_size;
+      if (limits->max_total_uncomp_size &&
+          total > limits->max_total_uncomp_size) {
+        err = ZIP_ELIMIT;
+        goto out;
+      }
+    }
+  }
   for (i = 0; i < n; ++i) {
     if (!mz_zip_reader_file_stat(zip_archive, i, &info)) {
       // Cannot get information about zip archive;
@@ -2752,9 +2838,20 @@ ssize_t zip_entry_read(struct zip_t *zip, void **buf, size_t *bufsize) {
   if (mz_zip_reader_is_file_a_directory(pzip, idx)) {
     return (ssize_t)ZIP_EINVENTTYPE;
   }
+  {
+    int err = zip_check_limits(zip, zip->entry.uncomp_size,
+                               zip->entry.uncomp_size);
+    if (err) {
+      return (ssize_t)err;
+    }
+  }
 
   if (zip->password) {
-    return zip_entry_decrypt_and_read(zip, buf, bufsize);
+    ssize_t n = zip_entry_decrypt_and_read(zip, buf, bufsize);
+    if (n > 0) {
+      zip_count_extracted(zip, (mz_uint64)n);
+    }
+    return n;
   }
 
   *buf = mz_zip_reader_extract_to_heap(pzip, idx, &size, 0);
@@ -2764,6 +2861,7 @@ ssize_t zip_entry_read(struct zip_t *zip, void **buf, size_t *bufsize) {
   if (bufsize) {
     *bufsize = size;
   }
+  zip_count_extracted(zip, (mz_uint64)size);
   return (ssize_t)size;
 }
 
@@ -2787,6 +2885,13 @@ ssize_t zip_entry_noallocread(struct zip_t *zip, void *buf, size_t bufsize) {
   if (mz_zip_reader_is_file_a_directory(pzip, (mz_uint)zip->entry.index)) {
     return (ssize_t)ZIP_EINVENTTYPE;
   }
+  {
+    int err = zip_check_limits(zip, zip->entry.uncomp_size,
+                               zip->entry.uncomp_size);
+    if (err) {
+      return (ssize_t)err;
+    }
+  }
 
   if (zip->password) {
     void *heap_buf = NULL;
@@ -2801,6 +2906,7 @@ ssize_t zip_entry_noallocread(struct zip_t *zip, void *buf, size_t bufsize) {
     }
     memcpy(buf, heap_buf, heap_size);
     free(heap_buf);
+    zip_count_extracted(zip, (mz_uint64)heap_size);
     return (ssize_t)heap_size;
   }
 
@@ -2809,6 +2915,7 @@ ssize_t zip_entry_noallocread(struct zip_t *zip, void *buf, size_t bufsize) {
     return (ssize_t)ZIP_EMEMNOALLOC;
   }
 
+  zip_count_extracted(zip, zip->entry.uncomp_size);
   return (ssize_t)zip->entry.uncomp_size;
 }
 
@@ -2844,6 +2951,12 @@ ssize_t zip_entry_noallocreadwithoffset(struct zip_t *zip, size_t offset,
   if (size > (size_t)zip->entry.uncomp_size - offset) {
     size = (size_t)(zip->entry.uncomp_size - (mz_uint64)offset);
   }
+  {
+    int err = zip_check_limits(zip, zip->entry.uncomp_size, (mz_uint64)size);
+    if (err) {
+      return (ssize_t)err;
+    }
+  }
 
   if (zip->password) {
     void *heap_buf = NULL;
@@ -2861,6 +2974,7 @@ ssize_t zip_entry_noallocreadwithoffset(struct zip_t *zip, size_t offset,
     }
     memcpy(buf, (mz_uint8 *)heap_buf + offset, size);
     free(heap_buf);
+    zip_count_extracted(zip, (mz_uint64)size);
     return (ssize_t)size;
   }
 
@@ -2898,7 +3012,11 @@ ssize_t zip_entry_noallocreadwithoffset(struct zip_t *zip, size_t offset,
     }
 
     // size is clamped to the entry, so a short read means corrupt data
-    return nread == size ? (ssize_t)nread : (ssize_t)ZIP_ENORITER;
+    if (nread == size) {
+      zip_count_extracted(zip, (mz_uint64)nread);
+      return (ssize_t)nread;
+    }
+    return (ssize_t)ZIP_ENORITER;
   }
 }
 
@@ -2923,6 +3041,13 @@ int zip_entry_fread(struct zip_t *zip, const char *filename) {
   idx = (mz_uint)zip->entry.index;
   if (mz_zip_reader_is_file_a_directory(pzip, idx)) {
     return ZIP_EINVENTTYPE;
+  }
+  {
+    int err = zip_check_limits(zip, zip->entry.uncomp_size,
+                               zip->entry.uncomp_size);
+    if (err) {
+      return err;
+    }
   }
 
   if (zip->password) {
@@ -2968,6 +3093,7 @@ int zip_entry_fread(struct zip_t *zip, const char *filename) {
   }
 #endif
 
+  zip_count_extracted(zip, zip->entry.uncomp_size);
   return 0;
 }
 #endif /* MINIZ_NO_STDIO */
@@ -2990,6 +3116,13 @@ int zip_entry_extract(struct zip_t *zip,
   }
 
   idx = (mz_uint)zip->entry.index;
+  {
+    int err = zip_check_limits(zip, zip->entry.uncomp_size,
+                               zip->entry.uncomp_size);
+    if (err) {
+      return err;
+    }
+  }
 
   if (zip->password) {
     void *heap_buf = NULL;
@@ -3003,12 +3136,15 @@ int zip_entry_extract(struct zip_t *zip,
       return ZIP_EINVIDX;
     }
     free(heap_buf);
+    zip_count_extracted(zip, zip->entry.uncomp_size);
     return 0;
   }
 
-  return (mz_zip_reader_extract_to_callback(pzip, idx, on_extract, arg, 0))
-             ? 0
-             : ZIP_EINVIDX;
+  if (!mz_zip_reader_extract_to_callback(pzip, idx, on_extract, arg, 0)) {
+    return ZIP_EINVIDX;
+  }
+  zip_count_extracted(zip, zip->entry.uncomp_size);
+  return 0;
 }
 
 #endif /* ZIP_ENABLE_INFLATE */
@@ -3108,6 +3244,16 @@ ssize_t zip_entries_deletebyindex(struct zip_t *zip, size_t entries[],
 int zip_stream_extract(const char *stream, size_t size, const char *dir,
                        int (*on_extract)(const char *filename, void *arg),
                        void *arg) {
+  return zip_stream_extract_with_limits(stream, size, dir, NULL, on_extract,
+                                        arg);
+}
+
+int zip_stream_extract_with_limits(const char *stream, size_t size,
+                                   const char *dir,
+                                   const struct zip_limits *limits,
+                                   int (*on_extract)(const char *filename,
+                                                     void *arg),
+                                   void *arg) {
   mz_zip_archive zip_archive;
   if (!stream || !dir) {
     // Cannot parse zip archive stream
@@ -3119,7 +3265,7 @@ int zip_stream_extract(const char *stream, size_t size, const char *dir,
     return ZIP_ENOINIT;
   }
 
-  return zip_archive_extract(&zip_archive, dir, on_extract, arg);
+  return zip_archive_extract(&zip_archive, dir, limits, on_extract, arg);
 }
 #endif /* MINIZ_NO_STDIO */
 
@@ -3450,6 +3596,13 @@ int zip_create(const char *zipname, const char *filenames[], size_t len) {
 
 int zip_extract(const char *zipname, const char *dir,
                 int (*on_extract)(const char *filename, void *arg), void *arg) {
+  return zip_extract_with_limits(zipname, dir, NULL, on_extract, arg);
+}
+
+int zip_extract_with_limits(const char *zipname, const char *dir,
+                            const struct zip_limits *limits,
+                            int (*on_extract)(const char *filename, void *arg),
+                            void *arg) {
   mz_zip_archive zip_archive;
 
   if (!zipname || !dir) {
@@ -3465,7 +3618,7 @@ int zip_extract(const char *zipname, const char *dir,
     return ZIP_ENOINIT;
   }
 
-  return zip_archive_extract(&zip_archive, dir, on_extract, arg);
+  return zip_archive_extract(&zip_archive, dir, limits, on_extract, arg);
 }
 
 #endif /* MINIZ_NO_STDIO */

@@ -704,6 +704,78 @@ MU_TEST(test_extract_symlink_longname_rejected) {
 }
 #endif
 
+MU_TEST(test_extract_limits) {
+  struct zip_t *zip = zip_open(ZIPNAME, 0, 'r');
+  struct zip_limits limits = {10, 0, 0};
+  struct zip_limits got = {0, 0, 0};
+  struct buffer_t buf;
+  void *data = NULL;
+  size_t size = 0;
+  char small[64];
+
+  mu_check(zip != NULL);
+  memset((void *)&buf, 0, sizeof(struct buffer_t));
+
+  /* every entry is larger than the per-entry bound */
+  mu_assert_int_eq(0, zip_set_limits(zip, &limits));
+  mu_assert_int_eq(0, zip_get_limits(zip, &got));
+  mu_assert_int_eq(10, got.max_entry_uncomp_size);
+  mu_assert_int_eq(0, zip_entry_open(zip, "test/test-1.txt"));
+  mu_assert_int_eq(ZIP_ELIMIT, zip_entry_read(zip, &data, &size));
+  mu_check(data == NULL);
+  mu_assert_int_eq(ZIP_ELIMIT,
+                   zip_entry_noallocread(zip, small, sizeof(small)));
+  mu_assert_int_eq(ZIP_ELIMIT, zip_entry_extract(zip, on_extract, &buf));
+  mu_assert_int_eq(0, buf.size);
+  mu_assert_int_eq(0, zip_entry_close(zip));
+
+  /* cumulative bound: the first entry fits, the second crosses it */
+  limits.max_entry_uncomp_size = 0;
+  limits.max_total_uncomp_size = strlen(TESTDATA1) + 1;
+  mu_assert_int_eq(0, zip_set_limits(zip, &limits));
+  mu_assert_int_eq(0, zip_entry_open(zip, "test/test-1.txt"));
+  mu_assert_int_eq(strlen(TESTDATA1), zip_entry_read(zip, &data, &size));
+  free(data);
+  data = NULL;
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  mu_assert_int_eq(0, zip_entry_open(zip, "dotfiles/.test"));
+  mu_assert_int_eq(ZIP_ELIMIT, zip_entry_read(zip, &data, &size));
+  mu_assert_int_eq(0, zip_entry_close(zip));
+
+  /* entry-count bound is checked when the limits are set */
+  limits.max_total_uncomp_size = 0;
+  limits.max_entries = 4;
+  mu_assert_int_eq(ZIP_ELIMIT, zip_set_limits(zip, &limits));
+  limits.max_entries = 5;
+  mu_assert_int_eq(0, zip_set_limits(zip, &limits));
+
+  /* clearing the limits restores the unbounded behavior */
+  mu_assert_int_eq(0, zip_set_limits(zip, NULL));
+  mu_assert_int_eq(0, zip_entry_open(zip, "test/test-1.txt"));
+  mu_assert_int_eq(strlen(TESTDATA1), zip_entry_read(zip, &data, &size));
+  mu_assert_int_eq(0, strncmp(data, TESTDATA1, size));
+  free(data);
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  zip_close(zip);
+
+  /* whole-archive extraction is rejected before anything is written */
+  limits.max_entries = 0;
+  limits.max_entry_uncomp_size = 10;
+  mu_assert_int_eq(ZIP_ELIMIT,
+                   zip_extract_with_limits(ZIPNAME, ".", &limits, NULL, NULL));
+  limits.max_entry_uncomp_size = 0;
+  limits.max_total_uncomp_size = 10;
+  mu_assert_int_eq(ZIP_ELIMIT,
+                   zip_extract_with_limits(ZIPNAME, ".", &limits, NULL, NULL));
+  limits.max_total_uncomp_size = 0;
+  limits.max_entries = 4;
+  mu_assert_int_eq(ZIP_ELIMIT,
+                   zip_extract_with_limits(ZIPNAME, ".", &limits, NULL, NULL));
+  limits.max_entries = 5;
+  mu_assert_int_eq(0,
+                   zip_extract_with_limits(ZIPNAME, ".", &limits, NULL, NULL));
+}
+
 MU_TEST_SUITE(test_extract_suite) {
   MU_SUITE_CONFIGURE(&test_setup, &test_teardown);
 
@@ -711,6 +783,7 @@ MU_TEST_SUITE(test_extract_suite) {
   MU_RUN_TEST(test_extract_stream);
   MU_RUN_TEST(test_extract_cstream);
   MU_RUN_TEST(test_extract_callback_abort);
+  MU_RUN_TEST(test_extract_limits);
 #if ZIP_HAVE_SYMLINK
   MU_RUN_TEST(test_extract_symlink_contained);
   MU_RUN_TEST(test_extract_symlink_absolute_rejected);
