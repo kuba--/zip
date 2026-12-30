@@ -2584,6 +2584,13 @@ int zip_entry_fwrite(struct zip_t *zip, const char *filename) {
 
 #if ZIP_ENABLE_INFLATE
 
+// An archive opened with a password can still hold unencrypted entries (each
+// entry carries its own encryption flag), so decrypt only the flagged ones.
+static mz_bool zip_entry_needs_decrypt(struct zip_t *zip) {
+  return zip->password && mz_zip_reader_is_file_encrypted(
+                              &(zip->archive), (mz_uint)zip->entry.index);
+}
+
 static ssize_t zip_entry_decrypt_and_read(struct zip_t *zip, void **buf,
                                           size_t *bufsize) {
   mz_zip_archive *pzip = &(zip->archive);
@@ -2753,7 +2760,7 @@ ssize_t zip_entry_read(struct zip_t *zip, void **buf, size_t *bufsize) {
     return (ssize_t)ZIP_EINVENTTYPE;
   }
 
-  if (zip->password) {
+  if (zip_entry_needs_decrypt(zip)) {
     return zip_entry_decrypt_and_read(zip, buf, bufsize);
   }
 
@@ -2788,7 +2795,7 @@ ssize_t zip_entry_noallocread(struct zip_t *zip, void *buf, size_t bufsize) {
     return (ssize_t)ZIP_EINVENTTYPE;
   }
 
-  if (zip->password) {
+  if (zip_entry_needs_decrypt(zip)) {
     void *heap_buf = NULL;
     size_t heap_size = 0;
     ssize_t n = zip_entry_decrypt_and_read(zip, &heap_buf, &heap_size);
@@ -2845,7 +2852,7 @@ ssize_t zip_entry_noallocreadwithoffset(struct zip_t *zip, size_t offset,
     size = (size_t)(zip->entry.uncomp_size - (mz_uint64)offset);
   }
 
-  if (zip->password) {
+  if (zip_entry_needs_decrypt(zip)) {
     void *heap_buf = NULL;
     size_t heap_size = 0;
     ssize_t n = zip_entry_decrypt_and_read(zip, &heap_buf, &heap_size);
@@ -2925,7 +2932,7 @@ int zip_entry_fread(struct zip_t *zip, const char *filename) {
     return ZIP_EINVENTTYPE;
   }
 
-  if (zip->password) {
+  if (zip_entry_needs_decrypt(zip)) {
     void *heap_buf = NULL;
     size_t heap_size = 0;
     ssize_t n = zip_entry_decrypt_and_read(zip, &heap_buf, &heap_size);
@@ -2991,7 +2998,7 @@ int zip_entry_extract(struct zip_t *zip,
 
   idx = (mz_uint)zip->entry.index;
 
-  if (zip->password) {
+  if (zip_entry_needs_decrypt(zip)) {
     void *heap_buf = NULL;
     size_t heap_size = 0;
     ssize_t n = zip_entry_decrypt_and_read(zip, &heap_buf, &heap_size);
