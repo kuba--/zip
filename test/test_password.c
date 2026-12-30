@@ -1033,6 +1033,128 @@ MU_TEST(test_password_stored_declared_size) {
   free(heap);
 }
 
+// A deflated, encrypted entry whose zip64 extra field declares an absurd
+// uncompressed size must not make the readers allocate that declared size
+// before producing the actual data.
+MU_TEST(test_password_deflate_declared_size) {
+  struct zip_t *zip;
+  void *raw_buf = NULL;
+  unsigned char *raw;
+  size_t raw_size = 0;
+  size_t i, cd = (size_t)-1, insert_pos, eocd = (size_t)-1;
+  unsigned int fnlen, extlen;
+  unsigned char buf[32];
+  ssize_t n;
+  static const unsigned char huge[8] = {0x1a, 0x01, 0x01, 0x01,
+                                        0x01, 0x01, 0x01, 0x00};
+
+  zip = zip_stream_open_with_password(NULL, 0, ZIP_DEFAULT_COMPRESSION_LEVEL,
+                                      'w', PASSWORD);
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_open(zip, "deflate.txt"));
+  mu_assert_int_eq(0, zip_entry_write(zip, TESTDATA1, strlen(TESTDATA1)));
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  mu_check(zip_stream_copy(zip, &raw_buf, &raw_size) > 0);
+  zip_stream_close(zip);
+  raw = (unsigned char *)raw_buf;
+
+  for (i = 0; i + 46 <= raw_size; i++) {
+    if (raw[i] == 0x50 && raw[i + 1] == 0x4b && raw[i + 2] == 0x01 &&
+        raw[i + 3] == 0x02) {
+      cd = i;
+      break;
+    }
+  }
+  mu_check(cd != (size_t)-1);
+  fnlen = (unsigned int)(raw[cd + 28] | (raw[cd + 29] << 8));
+  extlen = (unsigned int)(raw[cd + 30] | (raw[cd + 31] << 8));
+  mu_check(extlen >= 4);
+  insert_pos = cd + 46 + (size_t)fnlen + (size_t)extlen;
+  mu_check(insert_pos <= raw_size);
+
+  raw_buf = realloc(raw_buf, raw_size + 8);
+  mu_check(raw_buf != NULL);
+  raw = (unsigned char *)raw_buf;
+  memmove(raw + insert_pos + 8, raw + insert_pos, raw_size - insert_pos);
+  raw_size += 8;
+
+  // Turn the empty zip64 extra field into one with a huge uncompressed size
+  // and mark the 32-bit uncompressed-size field as a zip64 sentinel.
+  {
+    unsigned char *extra = raw + cd + 46 + (size_t)fnlen;
+    mu_check(extra[0] == 0x01 && extra[1] == 0x00);
+    extra[2] = 8;
+    extra[3] = 0;
+    memcpy(extra + 4, huge, sizeof(huge));
+    raw[cd + 24] = 0xff;
+    raw[cd + 25] = 0xff;
+    raw[cd + 26] = 0xff;
+    raw[cd + 27] = 0xff;
+    raw[cd + 30] = (unsigned char)(extlen + 8);
+    raw[cd + 31] = (unsigned char)((extlen + 8) >> 8);
+  }
+
+  for (i = raw_size - 22 + 1; i-- > 0;) {
+    if (raw[i] == 0x50 && raw[i + 1] == 0x4b && raw[i + 2] == 0x05 &&
+        raw[i + 3] == 0x06) {
+      eocd = i;
+      break;
+    }
+  }
+  mu_check(eocd != (size_t)-1);
+  raw[eocd + 12] = (unsigned char)(raw[eocd + 12] + 8);
+  {
+    size_t z64_eocd = (size_t)-1, z64_loc = (size_t)-1;
+    for (i = raw_size; i >= 4; i--) {
+      if (raw[i - 4] == 0x50 && raw[i - 3] == 0x4b && raw[i - 2] == 0x06 &&
+          raw[i - 1] == 0x07 && z64_loc == (size_t)-1) {
+        z64_loc = i - 4;
+      }
+      if (raw[i - 4] == 0x50 && raw[i - 3] == 0x4b && raw[i - 2] == 0x06 &&
+          raw[i - 1] == 0x06 && z64_eocd == (size_t)-1) {
+        z64_eocd = i - 4;
+      }
+    }
+    if (z64_eocd != (size_t)-1) {
+      raw[z64_eocd + 40] = (unsigned char)(raw[z64_eocd + 40] + 8);
+    }
+    if (z64_loc != (size_t)-1) {
+      raw[z64_loc + 8] = (unsigned char)(raw[z64_loc + 8] + 8);
+    }
+  }
+
+  zip = zip_stream_open_with_password((const char *)raw, raw_size, 0, 'r',
+                                      PASSWORD);
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_openbyindex(zip, 0));
+
+  memset(buf, 0, sizeof(buf));
+  n = zip_entry_noallocreadwithoffset(zip, 3, 8, buf);
+  mu_assert_int_eq(8, (int)n);
+  mu_check(memcmp(buf, &TESTDATA1[3], 8) == 0);
+
+  memset(buf, 0, sizeof(buf));
+  n = zip_entry_noallocread(zip, buf, sizeof(buf));
+  mu_assert_int_eq((int)strlen(TESTDATA1), (int)n);
+  mu_check(memcmp(buf, TESTDATA1, strlen(TESTDATA1)) == 0);
+
+  mu_assert_int_eq(ZIP_EMEMNOALLOC, (int)zip_entry_noallocread(zip, buf, 8));
+
+  {
+    void *heap = NULL;
+    size_t heap_size = 0;
+    n = zip_entry_read(zip, &heap, &heap_size);
+    mu_assert_int_eq((int)strlen(TESTDATA1), (int)n);
+    mu_assert_int_eq((int)strlen(TESTDATA1), (int)heap_size);
+    mu_check(memcmp(heap, TESTDATA1, heap_size) == 0);
+    free(heap);
+  }
+
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  zip_stream_close(zip);
+  free(raw);
+}
+
 MU_TEST_SUITE(test_password_suite) {
   MU_SUITE_CONFIGURE(&test_setup, &test_teardown);
 
@@ -1059,6 +1181,7 @@ MU_TEST_SUITE(test_password_suite) {
   MU_RUN_TEST(test_password_stream_stored);
   MU_RUN_TEST(test_password_encryption_not_deterministic);
   MU_RUN_TEST(test_password_stored_declared_size);
+  MU_RUN_TEST(test_password_deflate_declared_size);
 }
 
 #define UNUSED(x) (void)x

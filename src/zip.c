@@ -2584,25 +2584,25 @@ int zip_entry_fwrite(struct zip_t *zip, const char *filename) {
 
 #if ZIP_ENABLE_INFLATE
 
-static ssize_t zip_entry_decrypt_and_read(struct zip_t *zip, void **buf,
-                                          size_t *bufsize) {
+static ssize_t zip_entry_decrypt_prepare(struct zip_t *zip,
+                                         mz_zip_archive_file_stat *stat,
+                                         mz_uint8 **enc_data_out,
+                                         size_t *dec_size_out) {
   mz_zip_archive *pzip = &(zip->archive);
   mz_uint idx = (mz_uint)zip->entry.index;
-  mz_zip_archive_file_stat stat;
   mz_uint8 local_header[MZ_ZIP_LOCAL_DIR_HEADER_SIZE];
   mz_uint64 cur_file_ofs;
   mz_uint16 fname_len, extra_len;
   mz_uint8 *enc_data = NULL;
   mz_uint8 *dec_data = NULL;
-  void *out_buf = NULL;
   size_t enc_size, dec_size, i;
   struct zip_pkware_keys_t keys;
 
-  if (!mz_zip_reader_file_stat(pzip, idx, &stat)) {
+  if (!mz_zip_reader_file_stat(pzip, idx, stat)) {
     return (ssize_t)ZIP_ENOENT;
   }
 
-  cur_file_ofs = stat.m_local_header_ofs;
+  cur_file_ofs = stat->m_local_header_ofs;
   if (pzip->m_pRead(pzip->m_pIO_opaque, cur_file_ofs, local_header,
                     MZ_ZIP_LOCAL_DIR_HEADER_SIZE) !=
       MZ_ZIP_LOCAL_DIR_HEADER_SIZE) {
@@ -2614,12 +2614,12 @@ static ssize_t zip_entry_decrypt_and_read(struct zip_t *zip, void **buf,
   cur_file_ofs +=
       MZ_ZIP_LOCAL_DIR_HEADER_SIZE + (mz_uint64)fname_len + extra_len;
 
-  enc_size = (size_t)stat.m_comp_size;
+  enc_size = (size_t)stat->m_comp_size;
   if (enc_size < ZIP_PKWARE_ENCRYPT_HEADER_SIZE) {
     return (ssize_t)ZIP_EPASSWD;
   }
   if (cur_file_ofs > pzip->m_archive_size ||
-      stat.m_comp_size > pzip->m_archive_size - cur_file_ofs) {
+      stat->m_comp_size > pzip->m_archive_size - cur_file_ofs) {
     return (ssize_t)ZIP_EFREAD;
   }
 
@@ -2647,67 +2647,124 @@ static ssize_t zip_entry_decrypt_and_read(struct zip_t *zip, void **buf,
     dec_data[i] = zip_pkware_decrypt(&keys, dec_data[i]);
   }
 
-  if (stat.m_method == MZ_DEFLATED) {
-    size_t uncomp_size = (size_t)stat.m_uncomp_size;
-    if (uncomp_size == SIZE_MAX) {
-      free(enc_data);
-      return (ssize_t)ZIP_EOOMEM;
+  *enc_data_out = enc_data;
+  *dec_size_out = dec_size;
+  return 0;
+}
+
+struct zip_decrypt_heap {
+  mz_uint8 *buf;
+  size_t size;
+  size_t cap;
+  mz_uint64 limit;
+  mz_uint64 seen;
+  mz_uint32 crc;
+  mz_bool overflow;
+  mz_bool oom;
+};
+
+static int zip_decrypt_heap_reserve(struct zip_decrypt_heap *ctx, size_t need) {
+  size_t new_cap;
+  void *p;
+
+  if (need <= ctx->cap) {
+    return 1;
+  }
+  new_cap = ctx->cap ? ctx->cap : 4096;
+  while (new_cap < need) {
+    if (new_cap > (size_t)-1 / 2) {
+      new_cap = need;
+      break;
     }
-    out_buf = malloc(uncomp_size + 1);
-    if (!out_buf) {
-      free(enc_data);
-      return (ssize_t)ZIP_EOOMEM;
-    }
+    new_cap *= 2;
+  }
+  p = realloc(ctx->buf, new_cap);
+  if (!p) {
+    ctx->oom = MZ_TRUE;
+    return 0;
+  }
+  ctx->buf = (mz_uint8 *)p;
+  ctx->cap = new_cap;
+  return 1;
+}
 
-    size_t out_pos = 0;
-    {
-      tinfl_decompressor decomp;
-      size_t in_pos = 0;
-      tinfl_status tstatus;
-      tinfl_init(&decomp);
+static int zip_decrypt_heap_put(const void *pBuf, int len, void *pUser) {
+  struct zip_decrypt_heap *ctx = (struct zip_decrypt_heap *)pUser;
+  mz_uint64 n = (mz_uint64)(unsigned int)len;
 
-      for (;;) {
-        size_t in_avail = dec_size - in_pos;
-        size_t out_avail = uncomp_size - out_pos;
-
-        tstatus = tinfl_decompress(&decomp, dec_data + in_pos, &in_avail,
-                                   (mz_uint8 *)out_buf,
-                                   (mz_uint8 *)out_buf + out_pos, &out_avail,
-                                   TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-        in_pos += in_avail;
-        out_pos += out_avail;
-
-        if (tstatus == TINFL_STATUS_DONE)
-          break;
-        // the whole payload is already in dec_data and the output buffer is
-        // sized to the declared uncomp_size, so a NEEDS_MORE_INPUT or
-        // HAS_MORE_OUTPUT result means the entry is truncated or its declared
-        // size is wrong; bail out instead of spinning on it
-        free(enc_data);
-        free(out_buf);
-        return (ssize_t)ZIP_EPASSWD;
-      }
-    }
-
+  if (n > ctx->limit - ctx->seen) {
+    ctx->overflow = MZ_TRUE;
+    return 0;
+  }
+  if ((mz_uint64)ctx->size + n > (mz_uint64)((size_t)-1) - 1) {
+    ctx->oom = MZ_TRUE;
+    return 0;
+  }
+  if (!zip_decrypt_heap_reserve(ctx, ctx->size + (size_t)n + 1)) {
+    return 0;
+  }
+  memcpy(ctx->buf + ctx->size, pBuf, (size_t)n);
 #ifndef MINIZ_DISABLE_ZIP_READER_CRC32_CHECKS
-    if (mz_crc32(MZ_CRC32_INIT, (const mz_uint8 *)out_buf, out_pos) !=
-        stat.m_crc32) {
+  ctx->crc = (mz_uint32)mz_crc32(ctx->crc, (const mz_uint8 *)pBuf, (size_t)n);
+#endif
+  ctx->size += (size_t)n;
+  ctx->seen += n;
+  return 1;
+}
+
+static ssize_t zip_entry_decrypt_and_read(struct zip_t *zip, void **buf,
+                                          size_t *bufsize) {
+  mz_zip_archive_file_stat stat;
+  mz_uint8 *enc_data = NULL;
+  mz_uint8 *dec_data = NULL;
+  void *out_buf = NULL;
+  size_t dec_size = 0;
+  ssize_t err = zip_entry_decrypt_prepare(zip, &stat, &enc_data, &dec_size);
+
+  if (err < 0) {
+    return err;
+  }
+  dec_data = enc_data + ZIP_PKWARE_ENCRYPT_HEADER_SIZE;
+
+  if (stat.m_method == MZ_DEFLATED) {
+    struct zip_decrypt_heap heap;
+    size_t in_size = dec_size;
+    int ok;
+
+    memset(&heap, 0, sizeof(heap));
+    heap.limit = stat.m_uncomp_size;
+    heap.crc = MZ_CRC32_INIT;
+
+    ok = tinfl_decompress_mem_to_callback(dec_data, &in_size,
+                                          zip_decrypt_heap_put, &heap, 0);
+    if (!ok || heap.overflow) {
+      free(heap.buf);
       free(enc_data);
-      free(out_buf);
+      return heap.oom ? (ssize_t)ZIP_EOOMEM : (ssize_t)ZIP_EPASSWD;
+    }
+#ifndef MINIZ_DISABLE_ZIP_READER_CRC32_CHECKS
+    if (heap.crc != stat.m_crc32) {
+      free(heap.buf);
+      free(enc_data);
       return (ssize_t)ZIP_EPASSWD;
     }
 #endif
-
-    free(enc_data);
-    *buf = out_buf;
-    if (bufsize) {
-      *bufsize = out_pos;
+    if (!heap.buf) {
+      heap.buf = (mz_uint8 *)malloc(1);
+      if (!heap.buf) {
+        free(enc_data);
+        return (ssize_t)ZIP_EOOMEM;
+      }
     }
-    return (ssize_t)out_pos;
+    free(enc_data);
+    *buf = heap.buf;
+    if (bufsize) {
+      *bufsize = heap.size;
+    }
+    return (ssize_t)heap.size;
   } else {
-    size_t uncomp_size = (size_t)stat.m_uncomp_size;
-    if (dec_size > uncomp_size) {
-      dec_size = uncomp_size;
+    if ((mz_uint64)dec_size > stat.m_uncomp_size) {
+      dec_size = (size_t)stat.m_uncomp_size;
     }
     // size the copy from the stored data, not the declared size
     out_buf = malloc(dec_size + 1);
@@ -2730,6 +2787,121 @@ static ssize_t zip_entry_decrypt_and_read(struct zip_t *zip, void **buf,
       *bufsize = dec_size;
     }
     return (ssize_t)dec_size;
+  }
+}
+
+struct zip_decrypt_window {
+  mz_uint8 *buf;
+  size_t offset;
+  size_t size;
+  mz_uint64 limit;
+  mz_uint64 seen;
+  size_t copied;
+  mz_uint32 crc;
+  mz_bool overflow;
+};
+
+static int zip_decrypt_window_put(const void *pBuf, int len, void *pUser) {
+  struct zip_decrypt_window *ctx = (struct zip_decrypt_window *)pUser;
+  mz_uint64 n = (mz_uint64)(unsigned int)len;
+  mz_uint64 start, end, win_start, win_end;
+
+  if (n > ctx->limit - ctx->seen) {
+    ctx->overflow = MZ_TRUE;
+    return 0;
+  }
+
+  ctx->crc = (mz_uint32)mz_crc32(ctx->crc, (const mz_uint8 *)pBuf, (size_t)n);
+  start = ctx->seen;
+  end = start + n;
+  win_start = (mz_uint64)ctx->offset;
+  win_end = win_start + (mz_uint64)ctx->size;
+
+  if (end > win_start && start < win_end) {
+    mz_uint64 copy_start = (start > win_start) ? start : win_start;
+    mz_uint64 copy_end = (end < win_end) ? end : win_end;
+
+    if (copy_end > copy_start) {
+      size_t copy_len = (size_t)(copy_end - copy_start);
+      memcpy(ctx->buf + (size_t)(copy_start - win_start),
+             (const uint8_t *)pBuf + (size_t)(copy_start - start), copy_len);
+      if ((size_t)(copy_end - win_start) > ctx->copied) {
+        ctx->copied = (size_t)(copy_end - win_start);
+      }
+    }
+  }
+
+  ctx->seen = end;
+  return 1;
+}
+
+static ssize_t zip_entry_decrypt_read_window(struct zip_t *zip, size_t offset,
+                                             size_t size, void *buf,
+                                             mz_uint64 *total_size) {
+  mz_zip_archive_file_stat stat;
+  mz_uint8 *enc_data = NULL;
+  mz_uint8 *dec_data = NULL;
+  size_t dec_size = 0;
+  ssize_t err = zip_entry_decrypt_prepare(zip, &stat, &enc_data, &dec_size);
+
+  if (err < 0) {
+    return err;
+  }
+  dec_data = enc_data + ZIP_PKWARE_ENCRYPT_HEADER_SIZE;
+
+  if (stat.m_method == MZ_DEFLATED) {
+    struct zip_decrypt_window ctx;
+    size_t in_size = dec_size;
+    int ok;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.buf = (mz_uint8 *)buf;
+    ctx.offset = offset;
+    ctx.size = size;
+    ctx.limit = stat.m_uncomp_size;
+    ctx.crc = MZ_CRC32_INIT;
+
+    ok = tinfl_decompress_mem_to_callback(dec_data, &in_size,
+                                          zip_decrypt_window_put, &ctx, 0);
+    if (!ok || ctx.overflow
+#ifndef MINIZ_DISABLE_ZIP_READER_CRC32_CHECKS
+        || ctx.crc != stat.m_crc32
+#endif
+    ) {
+      free(enc_data);
+      return (ssize_t)ZIP_EPASSWD;
+    }
+    if (total_size) {
+      *total_size = ctx.seen;
+    }
+    free(enc_data);
+    return (ssize_t)ctx.copied;
+  } else {
+    size_t usable = dec_size;
+    size_t n = 0;
+
+    if ((mz_uint64)usable > stat.m_uncomp_size) {
+      usable = (size_t)stat.m_uncomp_size;
+    }
+#ifndef MINIZ_DISABLE_ZIP_READER_CRC32_CHECKS
+    if (mz_crc32(MZ_CRC32_INIT, (const mz_uint8 *)dec_data, usable) !=
+        stat.m_crc32) {
+      free(enc_data);
+      return (ssize_t)ZIP_EPASSWD;
+    }
+#endif
+    if (offset < usable) {
+      n = usable - offset;
+      if (n > size) {
+        n = size;
+      }
+      memcpy(buf, dec_data + offset, n);
+    }
+    if (total_size) {
+      *total_size = (mz_uint64)usable;
+    }
+    free(enc_data);
+    return (ssize_t)n;
   }
 }
 
@@ -2789,19 +2961,16 @@ ssize_t zip_entry_noallocread(struct zip_t *zip, void *buf, size_t bufsize) {
   }
 
   if (zip->password) {
-    void *heap_buf = NULL;
-    size_t heap_size = 0;
-    ssize_t n = zip_entry_decrypt_and_read(zip, &heap_buf, &heap_size);
+    mz_uint64 total_size = 0;
+    ssize_t n =
+        zip_entry_decrypt_read_window(zip, 0, bufsize, buf, &total_size);
     if (n < 0) {
       return n;
     }
-    if (heap_size > bufsize) {
-      free(heap_buf);
+    if (total_size > (mz_uint64)bufsize) {
       return (ssize_t)ZIP_EMEMNOALLOC;
     }
-    memcpy(buf, heap_buf, heap_size);
-    free(heap_buf);
-    return (ssize_t)heap_size;
+    return n;
   }
 
   if (!mz_zip_reader_extract_to_mem_no_alloc(pzip, (mz_uint)zip->entry.index,
@@ -2846,22 +3015,7 @@ ssize_t zip_entry_noallocreadwithoffset(struct zip_t *zip, size_t offset,
   }
 
   if (zip->password) {
-    void *heap_buf = NULL;
-    size_t heap_size = 0;
-    ssize_t n = zip_entry_decrypt_and_read(zip, &heap_buf, &heap_size);
-    if (n < 0) {
-      return n;
-    }
-    if (offset >= heap_size) {
-      free(heap_buf);
-      return (ssize_t)0;
-    }
-    if (size > heap_size - offset) {
-      size = heap_size - offset;
-    }
-    memcpy(buf, (mz_uint8 *)heap_buf + offset, size);
-    free(heap_buf);
-    return (ssize_t)size;
+    return zip_entry_decrypt_read_window(zip, offset, size, buf, NULL);
   }
 
   {
