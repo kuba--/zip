@@ -1808,13 +1808,19 @@ static int _zip_entry_open(struct zip_t *zip, const char *entryname,
     return ZIP_EINVENTNAME;
   }
 
-  if (zip->entry.name) {
+  /* Re-opening the currently open entry name must not free the buffer the
+   * caller's entryname points at (use-after-free): skip the cleanup and the
+   * re-clone when the name is unchanged, and only replace it otherwise. */
+  int same_entryname = (entryname == zip->entry.name);
+  if (!same_entryname && zip->entry.name) {
     CLEANUP(zip->entry.name);
   }
 
   pzip = &(zip->archive);
   if (pzip->m_zip_mode == MZ_ZIP_MODE_READING) {
-    zip->entry.name = zip_strclone(entryname, entrylen);
+    if (!same_entryname) {
+      zip->entry.name = zip_strclone(entryname, entrylen);
+    }
     if (!zip->entry.name) {
       // Cannot parse zip entry name
       return ZIP_EINVENTNAME;
