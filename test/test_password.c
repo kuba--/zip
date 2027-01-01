@@ -1033,6 +1033,72 @@ MU_TEST(test_password_stored_declared_size) {
   free(heap);
 }
 
+static size_t append_chunk(void *arg, uint64_t offset, const void *data,
+                           size_t size) {
+  memcpy((char *)arg + offset, data, size);
+  return size;
+}
+
+MU_TEST(test_password_unencrypted_entry) {
+  // encryption is a per-entry flag: a plain entry must stay readable next to an
+  // encrypted one when the archive is opened with a password
+  const char *names[] = {"plain-stored.txt", "plain-deflated.txt",
+                         "secret.txt"};
+  const char *data[] = {TESTDATA1, TESTDATA1, TESTDATA2};
+  const int levels[] = {0, ZIP_DEFAULT_COMPRESSION_LEVEL,
+                        ZIP_DEFAULT_COMPRESSION_LEVEL};
+  struct zip_t *zip;
+  size_t i;
+
+  for (i = 0; i < 3; i++) {
+    zip = zip_open_with_password(ZIPNAME, levels[i], i == 0 ? 'w' : 'a',
+                                 i == 2 ? PASSWORD : NULL);
+    mu_check(zip != NULL);
+    mu_assert_int_eq(0, zip_entry_open(zip, names[i]));
+    mu_assert_int_eq(0, zip_entry_write(zip, data[i], strlen(data[i])));
+    mu_assert_int_eq(0, zip_entry_close(zip));
+    zip_close(zip);
+  }
+
+  zip = zip_open_with_password(ZIPNAME, 0, 'r', PASSWORD);
+  mu_check(zip != NULL);
+  for (i = 0; i < 3; i++) {
+    const int len = (int)strlen(data[i]);
+    char buf[64] = {0};
+    void *heap = NULL;
+    size_t heapsize = 0;
+    FILE *fp;
+
+    mu_assert_int_eq(0, zip_entry_open(zip, names[i]));
+
+    mu_assert_int_eq(len, (int)zip_entry_read(zip, &heap, &heapsize));
+    mu_assert_int_eq(len, (int)heapsize);
+    mu_assert_int_eq(0, memcmp(heap, data[i], heapsize));
+    free(heap);
+
+    mu_assert_int_eq(len, (int)zip_entry_noallocread(zip, buf, sizeof(buf)));
+    mu_assert_int_eq(0, memcmp(buf, data[i], len));
+
+    mu_assert_int_eq(len - 5, (int)zip_entry_noallocreadwithoffset(
+                                  zip, 5, sizeof(buf), buf));
+    mu_assert_int_eq(0, memcmp(buf, data[i] + 5, len - 5));
+
+    memset(buf, 0, sizeof(buf));
+    mu_assert_int_eq(0, zip_entry_extract(zip, append_chunk, buf));
+    mu_assert_int_eq(0, memcmp(buf, data[i], len));
+
+    mu_assert_int_eq(0, zip_entry_fread(zip, WFILE));
+    fp = fopen(WFILE, "rb");
+    mu_check(fp != NULL);
+    mu_assert_int_eq(len, (int)fread(buf, 1, sizeof(buf), fp));
+    fclose(fp);
+    mu_assert_int_eq(0, memcmp(buf, data[i], len));
+
+    mu_assert_int_eq(0, zip_entry_close(zip));
+  }
+  zip_close(zip);
+}
+
 MU_TEST_SUITE(test_password_suite) {
   MU_SUITE_CONFIGURE(&test_setup, &test_teardown);
 
@@ -1059,6 +1125,7 @@ MU_TEST_SUITE(test_password_suite) {
   MU_RUN_TEST(test_password_stream_stored);
   MU_RUN_TEST(test_password_encryption_not_deterministic);
   MU_RUN_TEST(test_password_stored_declared_size);
+  MU_RUN_TEST(test_password_unencrypted_entry);
 }
 
 #define UNUSED(x) (void)x
