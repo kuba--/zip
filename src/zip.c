@@ -8,10 +8,16 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 #define __STDC_WANT_LIB_EXT1__ 1
+#define _CRT_RAND_S 1
 
 #include <errno.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
+
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 
 #if defined(_WIN32) || defined(__WIN32__) || defined(_MSC_VER) ||              \
     defined(__MINGW32__)
@@ -204,6 +210,63 @@ static mz_uint8 zip_pkware_encrypt_byte(struct zip_pkware_keys_t *keys,
   mz_uint8 enc = (mz_uint8)(c ^ k);
   zip_pkware_keys_update(keys, c);
   return enc;
+}
+
+/* Fills buf with len bytes from the operating system CSPRNG.
+   Returns 0 on success, -1 when no CSPRNG is available. Callers must fail
+   closed instead of falling back to predictable bytes. */
+static int zip_random_bytes(mz_uint8 *buf, size_t len) {
+#if defined(_WIN32) || defined(__WIN32__) || defined(_MSC_VER) ||              \
+    defined(__MINGW32__)
+  while (len > 0) {
+    unsigned int v = 0;
+    size_t n = len < sizeof(v) ? len : sizeof(v);
+    if (rand_s(&v) != 0) {
+      return -1;
+    }
+    memcpy(buf, &v, n);
+    buf += n;
+    len -= n;
+  }
+  return 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) ||    \
+    defined(__NetBSD__)
+  arc4random_buf(buf, len);
+  return 0;
+#else
+#if defined(__linux__)
+  while (len > 0) {
+    ssize_t n = getrandom(buf, len, 0);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    buf += (size_t)n;
+    len -= (size_t)n;
+  }
+  if (len == 0) {
+    return 0;
+  }
+#endif
+#ifndef MINIZ_NO_STDIO
+  {
+    FILE *f = fopen("/dev/urandom", "rb");
+    size_t n;
+    if (!f) {
+      return -1;
+    }
+    n = fread(buf, 1, len, f);
+    fclose(f);
+    return n == len ? 0 : -1;
+  }
+#else
+  (void)buf;
+  (void)len;
+  return -1;
+#endif
+#endif
 }
 #endif /* ZIP_ENABLE_DEFLATE */
 
@@ -1981,26 +2044,25 @@ static int _zip_entry_open(struct zip_t *zip, const char *entryname,
 
   if (zip->password) {
     mz_uint8 enc_header[ZIP_PKWARE_ENCRYPT_HEADER_SIZE];
+    mz_uint8 plain_header[ZIP_PKWARE_ENCRYPT_HEADER_SIZE - 1];
     size_t i;
-    // the header bytes below were derived only from crc32 of the header so far,
-    // a pure function of the password, so every entry encrypted with the same
-    // password got a byte-identical 12-byte header. that leaves the encryption
-    // deterministic (identical plaintext yields identical ciphertext) and lets
-    // entries share a keystream. salt the derivation with this entry's own
-    // local-header offset and time so each entry gets a distinct header; the
-    // salt is stirred per byte with a shift/xor mix to spread its bits.
-    mz_uint32 salt = (mz_uint32)zip->entry.header_offset ^
-                     (mz_uint32)(zip->entry.header_offset >> 16) ^
-                     (mz_uint32)zip->entry.m_time;
+    // the 11 random header bytes must be unpredictable. deriving them from
+    // the entry offset and time does not work: both are stored in the
+    // archive, so anyone holding the archive can recompute the header
+    // plaintext and, with the CRC check byte, gets the 12 contiguous
+    // known-plaintext bytes the Biham-Kocher attack on traditional PKWARE
+    // encryption needs to recover the internal state without the password.
+    // draw them from the OS CSPRNG and fail closed when none is available.
+    if (zip_random_bytes(plain_header, sizeof(plain_header)) != 0) {
+      err = ZIP_EINVAL;
+      goto cleanup;
+    }
 
     zip_pkware_keys_init_password(&zip->entry.enc_keys, zip->password);
 
     for (i = 0; i < ZIP_PKWARE_ENCRYPT_HEADER_SIZE - 1; i++) {
-      mz_uint8 rnd =
-          (mz_uint8)((mz_crc32(MZ_CRC32_INIT, enc_header, i) ^ salt) >>
-                     (i & 7));
-      enc_header[i] = zip_pkware_encrypt_byte(&zip->entry.enc_keys, rnd);
-      salt = (salt << 5) ^ (salt >> 7) ^ (mz_uint32)i;
+      enc_header[i] =
+          zip_pkware_encrypt_byte(&zip->entry.enc_keys, plain_header[i]);
     }
     enc_header[ZIP_PKWARE_ENCRYPT_HEADER_SIZE - 1] = zip_pkware_encrypt_byte(
         &zip->entry.enc_keys, (mz_uint8)(dos_time >> 8));

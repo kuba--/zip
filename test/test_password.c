@@ -993,6 +993,47 @@ MU_TEST(test_password_encryption_not_deterministic) {
   free(stream_buf);
 }
 
+static void *make_one_entry_archive(size_t *out_size) {
+  struct zip_t *zip;
+  void *buf = NULL;
+  zip = zip_stream_open_with_password(NULL, 0, 0, 'w', PASSWORD);
+  mu_check(zip != NULL);
+  mu_assert_int_eq(0, zip_entry_open(zip, "aa"));
+  mu_assert_int_eq(0, zip_entry_write(zip, TESTDATA1, strlen(TESTDATA1)));
+  mu_assert_int_eq(0, zip_entry_close(zip));
+  mu_check(zip_stream_copy(zip, &buf, out_size) > 0);
+  zip_stream_close(zip);
+  return buf;
+}
+
+MU_TEST(test_password_header_not_predictable) {
+  // the 11 random header bytes must come from a CSPRNG, not from the entry
+  // offset and time: both are stored in the archive, so deriving the header
+  // from them hands an attacker the 12 contiguous known-plaintext bytes
+  // (11 header bytes plus the CRC check byte) that the Biham-Kocher attack
+  // needs. two archives written in the same second at the same offset with
+  // the same password and plaintext must not encrypt identically.
+  void *a = NULL, *b = NULL;
+  size_t as = 0, bs = 0;
+  int attempt;
+  for (attempt = 0; attempt < 10; attempt++) {
+    free(a);
+    free(b);
+    a = make_one_entry_archive(&as);
+    b = make_one_entry_archive(&bs);
+    // local header DOS time and date at bytes 10..13; retry across a
+    // one-second boundary so both archives share offset and timestamp
+    if (as == bs && memcmp((const unsigned char *)a + 10,
+                           (const unsigned char *)b + 10, 4) == 0) {
+      break;
+    }
+  }
+  mu_check(as == bs);
+  mu_check(memcmp(a, b, as) != 0);
+  free(a);
+  free(b);
+}
+
 MU_TEST(test_password_stored_declared_size) {
   // a stored entry holding 16 bytes declares ~282 TB in a zip64 field; reading
   // it must not allocate the declared size
@@ -1124,6 +1165,7 @@ MU_TEST_SUITE(test_password_suite) {
   MU_RUN_TEST(test_password_multiple_writes);
   MU_RUN_TEST(test_password_stream_stored);
   MU_RUN_TEST(test_password_encryption_not_deterministic);
+  MU_RUN_TEST(test_password_header_not_predictable);
   MU_RUN_TEST(test_password_stored_declared_size);
   MU_RUN_TEST(test_password_unencrypted_entry);
 }
